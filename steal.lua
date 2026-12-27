@@ -1,5 +1,5 @@
 -- language: Luau, file: bb_recorder_ui.lua, target: Roblox Blade Ball (executor)
--- v3: every vararg use is at the top level of its own function. No nested '...'.
+-- Zero '...' anywhere in the script. Fixed-arity remote wrappers (up to 4 args).
 
 if getgenv().BBRecorderUI then
     getgenv().BBRecorderUI.Stop()
@@ -174,21 +174,16 @@ local function append_line(kind, text)
     end)
 end
 
-local function log(kind, name, args)
+local function log(kind, name, arg1, arg2, arg3, arg4)
     if not running then return end
     local parts = {}
-    local n = args.n or #args
-    for i = 1, n do
-        parts[i] = repr(args[i])
-    end
+    if arg1 ~= nil then parts[#parts + 1] = repr(arg1) end
+    if arg2 ~= nil then parts[#parts + 1] = repr(arg2) end
+    if arg3 ~= nil then parts[#parts + 1] = repr(arg3) end
+    if arg4 ~= nil then parts[#parts + 1] = repr(arg4) end
     local full = string.format("%s | %s", name, table.concat(parts, ", "))
     table.insert(log_buf, string.format("[%s] %s", kind, full))
     append_line(kind, full)
-end
-
--- pack varargs into a table with .n preserved
-local function pack(...)
-    return {n = select("#", ...), ...}
 end
 
 -- ---------------------------------------------------------------- button hooks
@@ -197,10 +192,10 @@ local function hook_button(btn)
     hooked[btn] = true
     local full = btn:GetFullName()
     btn.MouseButton1Click:Connect(function()
-        log("CLICK", full, {n = 1, btn:GetAttribute("ItemName") or btn.Name})
+        log("CLICK", full, btn:GetAttribute("ItemName") or btn.Name)
     end)
     btn.MouseButton1Down:Connect(function()
-        log("DOWN", full, {n = 0})
+        log("DOWN", full)
     end)
 end
 
@@ -224,25 +219,23 @@ local gui_conn = PG.DescendantAdded:Connect(function(d)
 end)
 
 -- ---------------------------------------------------------------- remote hooks
--- Top-level vararg function; no nested '...'
+-- Fixed-arity wrappers. Covers 0-4 args; remotes in this game use <=2.
 local function make_fire_wrapper(real_fn, full)
-    return function(...)
-        local args = pack(...)
-        log("FIRE", full, args)
-        return real_fn(table.unpack(args, 1, args.n))
+    return function(a1, a2, a3, a4)
+        log("FIRE", full, a1, a2, a3, a4)
+        return real_fn(a1, a2, a3, a4)
     end
 end
 
 local function make_invoke_wrapper(real_fn, full)
-    return function(...)
-        local args = pack(...)
-        log("INVOKE", full, args)
-        local ok, res = pcall(real_fn, table.unpack(args, 1, args.n))
+    return function(a1, a2, a3, a4)
+        log("INVOKE", full, a1, a2, a3, a4)
+        local ok, res = pcall(real_fn, a1, a2, a3, a4)
         if ok then
-            log("RESULT", full, {n = 1, res})
+            log("RESULT", full, res)
             return res
         else
-            log("RESULT", full, {n = 1, "ERR: " .. tostring(res)})
+            log("RESULT", full, "ERR: " .. tostring(res))
             error(res)
         end
     end
@@ -286,7 +279,7 @@ toggle_btn.MouseButton1Click:Connect(function()
     running = not running
     toggle_btn.Text = running and "STOP" or "START"
     toggle_btn.BackgroundColor3 = running and Color3.fromRGB(40, 140, 60) or Color3.fromRGB(200, 160, 40)
-    log("STATUS", "recording " .. (running and "resumed" or "paused"), {n = 0})
+    log("STATUS", "recording " .. (running and "resumed" or "paused"))
 end)
 
 clear_btn.MouseButton1Click:Connect(function()
@@ -295,7 +288,7 @@ clear_btn.MouseButton1Click:Connect(function()
         if c:IsA("TextLabel") then c:Destroy() end
     end
     line_count = 0
-    log("STATUS", "cleared", {n = 0})
+    log("STATUS", "cleared")
 end)
 
 copy_btn.MouseButton1Click:Connect(function()
@@ -321,5 +314,5 @@ getgenv().BBRecorderUI = {
     end,
 }
 
-log("STATUS", "recorder active", {n = 0})
+log("STATUS", "recorder active")
 print("[BBRecorderUI] active")

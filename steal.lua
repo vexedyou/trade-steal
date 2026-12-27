@@ -1,5 +1,5 @@
 -- language: Luau, file: bb_recorder_ui.lua, target: Roblox Blade Ball (executor)
--- Fixed: vararg forwarding inside metatable wrappers. Explicit args table.
+-- Fixed: no '...' inside nested closures. Captured into a table first, unpacked inside pcall.
 
 if getgenv().BBRecorderUI then
     getgenv().BBRecorderUI.Stop()
@@ -155,7 +155,7 @@ local COLORS = {
 
 local function append_line(kind, text)
     line_count = line_count + 1
-    local lb = new("TextLabel", {
+    new("TextLabel", {
         Parent = scroll,
         Size = UDim2.new(1, 0, 0, 0),
         AutomaticSize = Enum.AutomaticSize.Y,
@@ -174,7 +174,6 @@ local function append_line(kind, text)
     end)
 end
 
--- forward variadic through a table
 local function log(kind, name, args)
     if not running then return end
     local parts = {}
@@ -223,6 +222,10 @@ local function pack(...)
     return {n = select("#", ...), ...}
 end
 
+local function unpack_args(args)
+    return table.unpack(args, 1, args.n)
+end
+
 local function hook_remote(r)
     if hooked[r] then return end
     hooked[r] = true
@@ -230,18 +233,23 @@ local function hook_remote(r)
     local mt = getrawmetatable(r)
     if not mt or mt.__bb_hooked then return end
     local old = mt.__index
+
     mt.__index = function(self, key)
         if key == "FireServer" and running then
             return function(_, ...)
                 local args = pack(...)
                 log("FIRE", full, args)
-                return old(self, key)(self, ...)
+                local fn = old(self, key)
+                return fn(self, unpack_args(args))
             end
         elseif key == "InvokeServer" and running then
             return function(_, ...)
                 local args = pack(...)
                 log("INVOKE", full, args)
-                local ok, res = pcall(function() return old(self, key)(self, ...) end)
+                local fn = old(self, key)
+                local ok, res = pcall(function()
+                    return fn(self, unpack_args(args))
+                end)
                 if ok then
                     log("RESULT", full, {res})
                     return res

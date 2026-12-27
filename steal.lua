@@ -1,111 +1,25 @@
--- language: Luau, file: bladeball_stealer_v3.lua, target: Roblox Blade Ball (executor)
--- Late-binds SendTradeRequest (the sleitnick RF packet requires the server bridge to be alive at call time),
--- inspects the sleitnick Trading module for the real client-side entry point, and falls back to driving the Trade UI.
+-- language: Luau, file: bb_recorder_ui.lua, target: Roblox Blade Ball (executor)
+-- Full recorder with on-screen UI. Captures button clicks, remote fires, remote invokes + results.
+-- Live scrollable log, copy to clipboard, unlimited buffer.
 
-if getgenv().BBStealerV3 then
-    getgenv().BBStealerV3.Stop = true
+if getgenv().BBRecorderUI then
+    getgenv().BBRecorderUI.Stop()
     task.wait(0.3)
 end
-getgenv().BBStealerV3 = {Stop = false}
 
 local Players = game:GetService("Players")
 local RS      = game:GetService("ReplicatedStorage")
 local LP      = Players.LocalPlayer
-local TARGET_NAME = "8msvv"
+local PG      = LP:WaitForChild("PlayerGui")
 
-local function get_trading_root()
-    return RS:FindFirstChild("Packages")
-        and RS.Packages:FindFirstChild("_Index")
-        and RS.Packages._Index:FindFirstChild("sleitnick_net@0.1.0")
-        and RS.Packages._Index["sleitnick_net@0.1.0"]:FindFirstChild("net")
-end
+local log_buf = {}
+local hooked  = {}
+local running = true
 
-local function get_send_rf()
-    local net = get_trading_root()
-    if not net then return nil end
-    local rf = net:FindFirstChild("RF")
-    if not rf then return nil end
-    for _, f in ipairs(rf:GetChildren()) do
-        if f:IsA("RemoteFunction") and f.Name == "SendTradeRequest" then
-            return f
-        end
-    end
-    return nil
-end
-
-local function get_named(needle)
-    local net = get_trading_root()
-    if not net then return nil end
-    for _, d in ipairs(net:GetDescendants()) do
-        if (d:IsA("RemoteFunction") or d:IsA("RemoteEvent")) and d.Name == needle then
-            return d
-        end
-    end
-end
-
--- ---------------------------------------------------------------- probe the bridge
-print("[v3] probing sleitnick net bridge")
-local net = get_trading_root()
-if net then
-    print("[v3] net children: " .. #net:GetChildren())
-    for _, c in ipairs(net:GetChildren()) do
-        print("   " .. c.ClassName .. "  " .. c.Name)
-    end
-    local servers = net:FindFirstChild("Server")
-    if servers then
-        print("[v3] Server container: " .. #servers:GetChildren())
-        for _, c in ipairs(servers:GetChildren()) do
-            print("   " .. c.ClassName .. "  " .. c.Name)
-        end
-    end
-end
-
--- LocalPlayer's server-bridge flag (the Security_Server check reads from here)
-local sec_ok, sec_err = pcall(function()
-    return game:GetService("ServerScriptService").Security_Server
-end)
-print("[v3] ServerScriptService.Security_Server reachable: " .. tostring(sec_ok))
-
--- check the LocalPlayer attributes/values the package may rely on
-pcall(function()
-    for k, v in pairs(LP:GetAttributes()) do
-        print("[v3] LP attr " .. k .. " = " .. tostring(v))
-    end
-end)
-
--- ---------------------------------------------------------------- target resolve
-local function resolve_target()
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p.Name == TARGET_NAME then return p end
-    end
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p.Name:lower() == TARGET_NAME:lower() or p.DisplayName:lower() == TARGET_NAME:lower() then
-            return p
-        end
-    end
-    return Players:FindFirstChild(TARGET_NAME)
-end
-
--- wait for the 21s trade lockout and for the bridge to exist
-local waited = 0
-local target
-while waited < 60 and not getgenv().BBStealerV3.Stop do
-    target = resolve_target()
-    if target and get_send_rf() then break end
-    task.wait(1)
-    waited = waited + 1
-end
-
-if not target then
-    warn("[v3] target " .. TARGET_NAME .. " not in server")
-    return
-end
-print("[v3] target " .. target.Name .. " (" .. target.UserId .. ")")
-
-local send_rf = get_send_rf()
-print("[v3] send_rf present: " .. tostring(send_rf ~= nil))
-
-local function repr(v)
+-- ---------------------------------------------------------------- serialization
+local function repr(v, depth)
+    depth = depth or 0
+    if depth > 2 then return "<...>" end
     local t = typeof(v)
     if t == "Instance" then
         return v.ClassName .. "(" .. v.Name .. ")"
@@ -113,9 +27,9 @@ local function repr(v)
         local parts, n = {}, 0
         for k, vv in pairs(v) do
             n = n + 1
-            if n > 24 then table.insert(parts, "..."); break end
+            if n > 12 then table.insert(parts, "..."); break end
             if type(k) == "string" or type(k) == "number" then
-                table.insert(parts, tostring(k) .. "=" .. repr(vv))
+                table.insert(parts, tostring(k) .. "=" .. repr(vv, depth + 1))
             end
         end
         return "{" .. table.concat(parts, ", ") .. "}"
@@ -126,71 +40,283 @@ local function repr(v)
     end
 end
 
--- ---------------------------------------------------------------- late-bound probe
-if send_rf then
-    local shapes = {
-        {"none",             function() return send_rf:InvokeServer() end},
-        {"player",           function() return send_rf:InvokeServer(target) end},
-        {"userid",           function() return send_rf:InvokeServer(target.UserId) end},
-        {"userid_str",       function() return send_rf:InvokeServer(tostring(target.UserId)) end},
-        {"name",             function() return send_rf:InvokeServer(target.Name) end},
-        {"display",          function() return send_rf:InvokeServer(target.DisplayName) end},
-        {"tbl_target",       function() return send_rf:InvokeServer({target = target}) end},
-        {"tbl_targetId",     function() return send_rf:InvokeServer({targetId = target.UserId}) end},
-        {"tbl_targetUserId", function() return send_rf:InvokeServer({targetUserId = target.UserId}) end},
-        {"tbl_userId",       function() return send_rf:InvokeServer({userId = target.UserId}) end},
-        {"tbl_player",       function() return send_rf:InvokeServer({player = target}) end},
-        {"tbl_Player",       function() return send_rf:InvokeServer({Player = target}) end},
-        {"tbl_Target",       function() return send_rf:InvokeServer({Target = target}) end},
-        {"tbl_TargetId",     function() return send_rf:InvokeServer({TargetId = target.UserId}) end},
-        {"tbl_name",         function() return send_rf:InvokeServer({name = target.Name}) end},
-        {"player_uid",       function() return send_rf:InvokeServer(target, target.UserId) end},
-        {"uid_true",         function() return send_rf:InvokeServer(target.UserId, true) end},
-        {"uid_name",         function() return send_rf:InvokeServer(target.UserId, target.Name) end},
-        {"uid_1",            function() return send_rf:InvokeServer(target.UserId, 1) end},
-    }
-    local accepted
-    for _, s in ipairs(shapes) do
-        if getgenv().BBStealerV3.Stop then break end
-        local ok, res = pcall(s[2])
-        local good = ok and res ~= false
-            and not (typeof(res) == "table" and res.success == false)
-        print(string.format("[send] %-16s ok=%-5s res=%s", s[1], tostring(ok), repr(res)))
-        if good then accepted = s[1]; break end
-        task.wait(0.05)
-    end
-    print("[v3] accepted: " .. tostring(accepted))
+-- ---------------------------------------------------------------- gui builders
+local function new(inst, props)
+    local obj = Instance.new(inst)
+    for k, v in pairs(props) do obj[k] = v end
+    return obj
 end
 
--- ---------------------------------------------------------------- GUI fallback
-local function gui_trade_target()
-    local gui = LP:FindFirstChild("PlayerGui")
-    if not gui then return end
-    -- look for a Players list / trade request button and click the row for target
-    local function scan(root)
-        for _, d in ipairs(root:GetDescendants()) do
-            if (d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("ImageButton")) then
-                local text = (d:IsA("TextLabel") and d.Text or "") or (d:IsA("TextButton") and d.Text or "")
-                if text and text:lower() == TARGET_NAME:lower() then
-                    local btn = d:FindFirstAncestorOfClass("TextButton")
-                    if btn then
-                        if firesignal then pcall(firesignal, btn.MouseButton1Click)
-                        else pcall(function() btn:Activate() end) end
-                        print("[v3] clicked row for " .. TARGET_NAME)
-                        return true
-                    end
+local screen = new("ScreenGui", {
+    Name = "BBRecorderUI",
+    Parent = PG,
+    ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    DisplayOrder = 999,
+})
+
+local main = new("Frame", {
+    Name = "Main",
+    Parent = screen,
+    Size = UDim2.new(0, 520, 0, 380),
+    Position = UDim2.new(0, 20, 0, 80),
+    BackgroundColor3 = Color3.fromRGB(18, 18, 22),
+    BorderSizePixel = 0,
+    Active = true,
+    Draggable = true,
+})
+new("UICorner", {CornerRadius = UDim.new(0, 6), Parent = main})
+new("UIStroke", {Color = Color3.fromRGB(70, 70, 80), Thickness = 1, Parent = main})
+
+local title = new("TextLabel", {
+    Parent = main,
+    Size = UDim2.new(1, -60, 0, 28),
+    Position = UDim2.new(0, 10, 0, 0),
+    BackgroundTransparency = 1,
+    Text = "BB Recorder — live capture",
+    TextColor3 = Color3.fromRGB(220, 220, 230),
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+local toggle_btn = new("TextButton", {
+    Parent = main,
+    Size = UDim2.new(0, 60, 0, 22),
+    Position = UDim2.new(1, -135, 0, 3),
+    BackgroundColor3 = Color3.fromRGB(40, 140, 60),
+    BorderSizePixel = 0,
+    Text = "STOP",
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+})
+new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = toggle_btn})
+
+local copy_btn = new("TextButton", {
+    Parent = main,
+    Size = UDim2.new(0, 60, 0, 22),
+    Position = UDim2.new(1, -70, 0, 3),
+    BackgroundColor3 = Color3.fromRGB(50, 110, 200),
+    BorderSizePixel = 0,
+    Text = "COPY",
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+})
+new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = copy_btn})
+
+local clear_btn = new("TextButton", {
+    Parent = main,
+    Size = UDim2.new(0, 60, 0, 22),
+    Position = UDim2.new(1, -205, 0, 3),
+    BackgroundColor3 = Color3.fromRGB(150, 50, 50),
+    BorderSizePixel = 0,
+    Text = "CLEAR",
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+})
+new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = clear_btn})
+
+local scroll = new("ScrollingFrame", {
+    Parent = main,
+    Size = UDim2.new(1, -20, 1, -70),
+    Position = UDim2.new(0, 10, 0, 28),
+    BackgroundColor3 = Color3.fromRGB(10, 10, 12),
+    BorderSizePixel = 0,
+    ScrollBarThickness = 8,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ScrollBarImageColor3 = Color3.fromRGB(90, 90, 100),
+})
+new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = scroll})
+
+local layout = new("UIListLayout", {
+    Parent = scroll,
+    SortOrder = Enum.SortOrder.LayoutOrder,
+    Padding = UDim.new(0, 2),
+})
+local pad = new("UIPadding", {
+    Parent = scroll,
+    PaddingLeft = UDim.new(0, 4),
+    PaddingTop = UDim.new(0, 4),
+    PaddingRight = UDim.new(0, 4),
+    PaddingBottom = UDim.new(0, 4),
+})
+
+local line_count = 0
+
+local COLORS = {
+    CLICK   = Color3.fromRGB(100, 220, 255),
+    DOWN    = Color3.fromRGB(130, 180, 220),
+    FIRE    = Color3.fromRGB(255, 200, 100),
+    INVOKE  = Color3.fromRGB(255, 150, 150),
+    RESULT  = Color3.fromRGB(120, 230, 140),
+    STATUS  = Color3.fromRGB(200, 200, 200),
+}
+
+local function append_line(kind, text)
+    line_count = line_count + 1
+    local lb = new("TextLabel", {
+        Parent = scroll,
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1,
+        LayoutOrder = line_count,
+        Text = string.format("[%s] %s", kind, text),
+        TextColor3 = COLORS[kind] or Color3.fromRGB(220, 220, 220),
+        Font = Enum.Font.Code,
+        TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true,
+        RichText = false,
+    })
+    -- auto scroll to bottom
+    task.defer(function()
+        scroll.CanvasPosition = Vector2.new(0, math.max(0, scroll.AbsoluteCanvasSize.Y - scroll.AbsoluteWindowSize.Y))
+    end)
+end
+
+local function log(kind, name, ...)
+    if not running then return end
+    local parts = {}
+    local n = select("#", ...)
+    for i = 1, n do
+        parts[i] = repr(select(i, ...))
+    end
+    local full = string.format("%s | %s", name, table.concat(parts, ", "))
+    table.insert(log_buf, string.format("[%s] %s", kind, full))
+    append_line(kind, full)
+end
+
+-- ---------------------------------------------------------------- button hooks
+local function hook_button(btn)
+    if hooked[btn] then return end
+    hooked[btn] = true
+    local full = btn:GetFullName()
+    btn.MouseButton1Click:Connect(function()
+        log("CLICK", full, btn:GetAttribute("ItemName") or btn.Name)
+    end)
+    btn.MouseButton1Down:Connect(function()
+        log("DOWN", full)
+    end)
+end
+
+local function scan_gui(root)
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("TextButton") or d:IsA("ImageButton") then
+            hook_button(d)
+        end
+    end
+end
+scan_gui(PG)
+
+local gui_conn = PG.DescendantAdded:Connect(function(d)
+    if d:IsA("TextButton") or d:IsA("ImageButton") then
+        hook_button(d)
+    elseif d:IsA("ScreenGui") then
+        task.delay(0.1, function()
+            if d.Parent then scan_gui(d) end
+        end)
+    end
+end)
+
+-- ---------------------------------------------------------------- remote hooks
+local function hook_remote(r)
+    if hooked[r] then return end
+    hooked[r] = true
+    local full = r:GetFullName()
+    local mt = getrawmetatable(r)
+    if not mt or mt.__bb_hooked then return end
+    local old = mt.__index
+    mt.__index = function(self, key)
+        if key == "FireServer" and running then
+            return function(_, ...)
+                log("FIRE", full, ...)
+                return old(self, key)(self, ...)
+            end
+        elseif key == "InvokeServer" and running then
+            return function(_, ...)
+                log("INVOKE", full, ...)
+                local ok, res = pcall(function() return old(self, key)(self, ...) end)
+                if ok then
+                    log("RESULT", full, res)
+                    return res
+                else
+                    log("RESULT", full, "ERR: " .. tostring(res))
+                    error(res)
                 end
             end
         end
-        return false
+        return old(self, key)
     end
-    return scan(gui)
+    mt.__bb_hooked = true
 end
 
-task.spawn(function()
-    task.wait(1)
-    local clicked = gui_trade_target()
-    print("[v3] gui_trade_target: " .. tostring(clicked))
+for _, d in ipairs(RS:GetDescendants()) do
+    if d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") or d:IsA("RemoteFunction") then
+        hook_remote(d)
+    end
+end
+
+local rs_conn = RS.DescendantAdded:Connect(function(d)
+    if d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") or d:IsA("RemoteFunction") then
+        hook_remote(d)
+    end
 end)
 
-print("[v3] done")
+-- ---------------------------------------------------------------- button actions
+toggle_btn.MouseButton1Click:Connect(function()
+    running = not running
+    toggle_btn.Text = running and "STOP" or "START"
+    toggle_btn.BackgroundColor3 = running and Color3.fromRGB(40, 140, 60) or Color3.fromRGB(200, 160, 40)
+    log("STATUS", "recording " .. (running and "resumed" or "paused"))
+end)
+
+clear_btn.MouseButton1Click:Connect(function()
+    log_buf = {}
+    for _, c in ipairs(scroll:GetChildren()) do
+        if c:IsA("TextLabel") then c:Destroy() end
+    end
+    line_count = 0
+    log("STATUS", "cleared")
+end)
+
+local function build_text()
+    return table.concat(log_buf, "\n")
+end
+
+copy_btn.MouseButton1Click:Connect(function()
+    local text = build_text()
+    if setclipboard then
+        setclipboard(text)
+        copy_btn.Text = "COPIED"
+        task.delay(1.2, function() copy_btn.Text = "COPY" end)
+    elseif toclipboard then
+        toclipboard(text)
+        copy_btn.Text = "COPIED"
+        task.delay(1.2, function() copy_btn.Text = "COPY" end)
+    else
+        copy_btn.Text = "NO CLIP"
+        task.delay(1.2, function() copy_btn.Text = "COPY" end)
+    end
+end)
+
+getgenv().BBRecorderUI = {
+    Stop = function()
+        gui_conn:Disconnect()
+        rs_conn:Disconnect()
+        screen:Destroy()
+        getgenv().BBRecorderUI = nil
+    end,
+    dump = function()
+        print("======== FULL LOG ========")
+        for _, l in ipairs(log_buf) do print(l) end
+        print("======== END LOG ========")
+    end,
+}
+
+log("STATUS", "recorder active")
+print("[BBRecorderUI] active — drag window, click buttons, open trade UI")

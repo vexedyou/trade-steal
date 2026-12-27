@@ -1,5 +1,5 @@
 -- language: Luau, file: bb_recorder_ui.lua, target: Roblox Blade Ball (executor)
--- Fixed: no '...' inside nested closures. Captured into a table first, unpacked inside pcall.
+-- v3: every vararg use is at the top level of its own function. No nested '...'.
 
 if getgenv().BBRecorderUI then
     getgenv().BBRecorderUI.Stop()
@@ -177,12 +177,18 @@ end
 local function log(kind, name, args)
     if not running then return end
     local parts = {}
-    for i = 1, #args do
+    local n = args.n or #args
+    for i = 1, n do
         parts[i] = repr(args[i])
     end
     local full = string.format("%s | %s", name, table.concat(parts, ", "))
     table.insert(log_buf, string.format("[%s] %s", kind, full))
     append_line(kind, full)
+end
+
+-- pack varargs into a table with .n preserved
+local function pack(...)
+    return {n = select("#", ...), ...}
 end
 
 -- ---------------------------------------------------------------- button hooks
@@ -191,10 +197,10 @@ local function hook_button(btn)
     hooked[btn] = true
     local full = btn:GetFullName()
     btn.MouseButton1Click:Connect(function()
-        log("CLICK", full, {btn:GetAttribute("ItemName") or btn.Name})
+        log("CLICK", full, {n = 1, btn:GetAttribute("ItemName") or btn.Name})
     end)
     btn.MouseButton1Down:Connect(function()
-        log("DOWN", full, {})
+        log("DOWN", full, {n = 0})
     end)
 end
 
@@ -218,12 +224,28 @@ local gui_conn = PG.DescendantAdded:Connect(function(d)
 end)
 
 -- ---------------------------------------------------------------- remote hooks
-local function pack(...)
-    return {n = select("#", ...), ...}
+-- Top-level vararg function; no nested '...'
+local function make_fire_wrapper(real_fn, full)
+    return function(...)
+        local args = pack(...)
+        log("FIRE", full, args)
+        return real_fn(table.unpack(args, 1, args.n))
+    end
 end
 
-local function unpack_args(args)
-    return table.unpack(args, 1, args.n)
+local function make_invoke_wrapper(real_fn, full)
+    return function(...)
+        local args = pack(...)
+        log("INVOKE", full, args)
+        local ok, res = pcall(real_fn, table.unpack(args, 1, args.n))
+        if ok then
+            log("RESULT", full, {n = 1, res})
+            return res
+        else
+            log("RESULT", full, {n = 1, "ERR: " .. tostring(res)})
+            error(res)
+        end
+    end
 end
 
 local function hook_remote(r)
@@ -233,33 +255,16 @@ local function hook_remote(r)
     local mt = getrawmetatable(r)
     if not mt or mt.__bb_hooked then return end
     local old = mt.__index
+    if type(old) ~= "function" then return end
 
     mt.__index = function(self, key)
+        local real_fn = old(self, key)
         if key == "FireServer" and running then
-            return function(_, ...)
-                local args = pack(...)
-                log("FIRE", full, args)
-                local fn = old(self, key)
-                return fn(self, unpack_args(args))
-            end
+            return make_fire_wrapper(real_fn, full)
         elseif key == "InvokeServer" and running then
-            return function(_, ...)
-                local args = pack(...)
-                log("INVOKE", full, args)
-                local fn = old(self, key)
-                local ok, res = pcall(function()
-                    return fn(self, unpack_args(args))
-                end)
-                if ok then
-                    log("RESULT", full, {res})
-                    return res
-                else
-                    log("RESULT", full, {"ERR: " .. tostring(res)})
-                    error(res)
-                end
-            end
+            return make_invoke_wrapper(real_fn, full)
         end
-        return old(self, key)
+        return real_fn
     end
     mt.__bb_hooked = true
 end
@@ -281,7 +286,7 @@ toggle_btn.MouseButton1Click:Connect(function()
     running = not running
     toggle_btn.Text = running and "STOP" or "START"
     toggle_btn.BackgroundColor3 = running and Color3.fromRGB(40, 140, 60) or Color3.fromRGB(200, 160, 40)
-    log("STATUS", "recording " .. (running and "resumed" or "paused"), {})
+    log("STATUS", "recording " .. (running and "resumed" or "paused"), {n = 0})
 end)
 
 clear_btn.MouseButton1Click:Connect(function()
@@ -290,23 +295,16 @@ clear_btn.MouseButton1Click:Connect(function()
         if c:IsA("TextLabel") then c:Destroy() end
     end
     line_count = 0
-    log("STATUS", "cleared", {})
+    log("STATUS", "cleared", {n = 0})
 end)
 
 copy_btn.MouseButton1Click:Connect(function()
     local text = table.concat(log_buf, "\n")
-    if setclipboard then
-        setclipboard(text)
-        copy_btn.Text = "COPIED"
-        task.delay(1.2, function() copy_btn.Text = "COPY" end)
-    elseif toclipboard then
-        toclipboard(text)
-        copy_btn.Text = "COPIED"
-        task.delay(1.2, function() copy_btn.Text = "COPY" end)
-    else
-        copy_btn.Text = "NO CLIP"
-        task.delay(1.2, function() copy_btn.Text = "COPY" end)
-    end
+    local ok = false
+    if setclipboard then ok = pcall(setclipboard, text)
+    elseif toclipboard then ok = pcall(toclipboard, text) end
+    copy_btn.Text = ok and "COPIED" or "NO CLIP"
+    task.delay(1.2, function() copy_btn.Text = "COPY" end)
 end)
 
 getgenv().BBRecorderUI = {
@@ -323,5 +321,5 @@ getgenv().BBRecorderUI = {
     end,
 }
 
-log("STATUS", "recorder active", {})
+log("STATUS", "recorder active", {n = 0})
 print("[BBRecorderUI] active")

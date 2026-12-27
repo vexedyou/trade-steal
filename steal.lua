@@ -1,97 +1,153 @@
--- language: Lua (Luau), file: dump_all_functions.lua
--- target: Roblox Blade Ball, executor with getgc / debug.info / setclipboard
--- *enumerates every function in the GC heap, formats one line each, copies to clipboard*
+-- language: Lua (Luau), file: dump_all_functions_v2.lua
+-- target: Roblox Blade Ball, executor with getgc / debug.info / any clipboard function
+-- *pcall-isolated stages, tries setclipboard/writeclipboard/toclipboard, prints count + fallback*
 
-local Players = game:GetService("Players")
-local LP = Players.LocalPlayer
-
-local function safe(fn, ...)
-    local ok, a, b, c, d = pcall(fn, ...)
-    if ok then return a, b, c, d end
-    return nil, nil, nil, nil
+local function tryClipboard(text)
+    local candidates = {
+        rawget and rawget(getfenv(), "setclipboard") or setclipboard,
+        rawget and rawget(getfenv(), "writeclipboard") or writeclipboard,
+        rawget and rawget(getfenv(), "toclipboard") or toclipboard,
+        rawget and rawget(getfenv(), "Clipboard") or Clipboard,
+    }
+    local tried = 0
+    for _, fn in ipairs(candidates) do
+        if type(fn) == "function" then
+            tried = tried + 1
+            local ok, err = pcall(fn, text)
+            if ok then
+                print("[Dump] clipboard set via candidate #" .. tried)
+                return true
+            else
+                print("[Dump] clipboard candidate #" .. tried .. " failed: " .. tostring(err))
+            end
+        end
+    end
+    return false
 end
 
 local function describe(fn)
-    local src   = safe(debug.info, fn, "s")
-    local name  = safe(debug.info, fn, "n")
-    local line  = safe(debug.info, fn, "l")
-    local argc  = safe(debug.info, fn, "a")
+    local okN, name = pcall(debug.info, fn, "n")
+    local okS, src  = pcall(debug.info, fn, "s")
+    local okL, line = pcall(debug.info, fn, "l")
+    local okA, argc = pcall(debug.info, fn, "a")
     return string.format(
         "name=%s | source=%s | line=%s | args=%s",
-        tostring(name or "?"),
-        tostring(src or "?"),
-        tostring(line or "?"),
-        tostring(argc or -1)
+        okN and tostring(name) or "?",
+        okS and tostring(src)  or "?",
+        okL and tostring(line) or "?",
+        okA and tostring(argc) or "-1"
     )
 end
 
 local lines = {}
 local seen = {}
 local total = 0
-local failed = 0
+local errors = {}
 
--- Every function live in the GC, including tables' methods and closures
-if type(getgc) == "function" then
-    for _, obj in ipairs(getgc(true)) do
-        local t = type(obj)
-        if t == "function" then
-            if not seen[obj] then
-                seen[obj] = true
-                lines[#lines + 1] = describe(obj)
-                total = total + 1
-            end
-        elseif t == "table" then
-            -- walk one level of table functions (methods, handlers)
-            for k, v in pairs(obj) do
-                if type(v) == "function" and not seen[v] then
-                    seen[v] = true
-                    lines[#lines + 1] = describe(v) .. " | table_key=" .. tostring(k)
+-- Stage 1: getgc functions
+do
+    local ok, gc = pcall(function() return getgc(true) end)
+    if ok and gc then
+        for _, obj in ipairs(gc) do
+            local t = type(obj)
+            if t == "function" then
+                if not seen[obj] then
+                    seen[obj] = true
+                    local ok2, line = pcall(describe, obj)
+                    lines[#lines + 1] = ok2 and line or ("<describe failed: " .. tostring(line) .. ">")
                     total = total + 1
                 end
-            end
-        end
-    end
-else
-    failed = failed + 1
-    lines[#lines + 1] = "[ERROR] getgc not available in this executor"
-end
-
--- Also walk game services' descendants for bound methods/connections not in getgc
-if type(getconnections) == "function" then
-    for _, d in ipairs(game:GetDescendants()) do
-        for _, sigName in ipairs({"MouseButton1Click", "Activated", "Changed", "AncestryChanged"}) do
-            local sig = d[sigName]
-            if sig then
-                local ok, conns = pcall(getconnections, sig)
-                if ok and conns then
-                    for _, c in ipairs(conns) do
-                        local fn = c.Function
-                        if type(fn) == "function" and not seen[fn] then
-                            seen[fn] = true
-                            lines[#lines + 1] = describe(fn) .. " | via=" .. d:GetFullName() .. "." .. sigName
-                            total = total + 1
+            elseif t == "table" then
+                local ok3, iter = pcall(function()
+                    local out = {}
+                    for k, v in pairs(obj) do
+                        if type(v) == "function" and not seen[v] then
+                            seen[v] = true
+                            out[#out + 1] = {k = k, v = v}
                         end
+                    end
+                    return out
+                end)
+                if ok3 and iter then
+                    for _, pair in ipairs(iter) do
+                        local ok4, line = pcall(describe, pair.v)
+                        local base = ok4 and line or "<describe failed>"
+                        lines[#lines + 1] = base .. " | table_key=" .. tostring(pair.k)
+                        total = total + 1
                     end
                 end
             end
         end
+    else
+        errors[#errors + 1] = "getgc: " .. tostring(gc)
     end
 end
 
-local output = table.concat(lines, "\n")
-local header = string.format(
-    "=== ALL LIVE FUNCTIONS ===\ntotal=%d failed=%d\ntimestamp=%s\n\n",
-    total, failed, os.date("%Y-%m-%d %H:%M:%S")
-)
-local full = header .. output
+-- Stage 2: game signal connections
+do
+    local ok, fn = pcall(function() return getconnections end)
+    if ok and type(fn) == "function" then
+        local ok2, descendants = pcall(function() return game:GetDescendants() end)
+        if ok2 and descendants then
+            for _, d in ipairs(descendants) do
+                for _, sigName in ipairs({"MouseButton1Click", "Activated", "Changed", "AncestryChanged"}) do
+                    local sig = d[sigName]
+                    if sig then
+                        local ok3, conns = pcall(fn, sig)
+                        if ok3 and conns then
+                            for _, c in ipairs(conns) do
+                                local cfn = c.Function
+                                if type(cfn) == "function" and not seen[cfn] then
+                                    seen[cfn] = true
+                                    local ok4, line = pcall(describe, cfn)
+                                    local base = ok4 and line or "<describe failed>"
+                                    lines[#lines + 1] = base .. " | via=" .. d:GetFullName() .. "." .. sigName
+                                    total = total + 1
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        else
+            errors[#errors + 1] = "GetDescendants: " .. tostring(descendants)
+        end
+    else
+        errors[#errors + 1] = "getconnections unavailable"
+    end
+end
 
-if type(setclipboard) == "function" then
-    setclipboard(full)
-    print(string.format("[Dump] %d functions copied to clipboard (%d bytes)", total, #full))
-else
-    warn("[Dump] setclipboard unavailable — printing to console instead")
+local header = string.format(
+    "=== ALL LIVE FUNCTIONS ===\ntotal=%d errors=%d\ntimestamp=%s\n\n",
+    total, #errors, os.date("%Y-%m-%d %H:%M:%S")
+)
+local body = table.concat(lines, "\n")
+local full = header .. body
+
+if #errors > 0 then
+    print("[Dump] errors:")
+    for _, e in ipairs(errors) do
+        print("  - " .. e)
+    end
+end
+
+print(string.format("[Dump] built list: %d functions, %d bytes", total, #full))
+
+local copied = tryClipboard(full)
+if not copied then
+    warn("[Dump] all clipboard functions failed — printing to console")
     print(full)
 end
 
--- also print a short summary so you can see the count without opening clipboard
-print(string.format("[Dump] summary: %d functions, %d lines, %d bytes", total, #lines, #full))
+-- minimal file write fallback for executors that expose writefile
+do
+    local ok, wf = pcall(function() return writefile end)
+    if ok and type(wf) == "function" then
+        local ok2, err = pcall(wf, "all_functions.txt", full)
+        if ok2 then
+            print("[Dump] also wrote all_functions.txt (" .. #full .. " bytes)")
+        else
+            print("[Dump] writefile failed: " .. tostring(err))
+        end
+    end
+end

@@ -1,6 +1,5 @@
 -- language: Luau, file: bb_recorder_ui.lua, target: Roblox Blade Ball (executor)
--- Full recorder with on-screen UI. Captures button clicks, remote fires, remote invokes + results.
--- Live scrollable log, copy to clipboard, unlimited buffer.
+-- Fixed: vararg forwarding inside metatable wrappers. Explicit args table.
 
 if getgenv().BBRecorderUI then
     getgenv().BBRecorderUI.Stop()
@@ -16,7 +15,6 @@ local log_buf = {}
 local hooked  = {}
 local running = true
 
--- ---------------------------------------------------------------- serialization
 local function repr(v, depth)
     depth = depth or 0
     if depth > 2 then return "<...>" end
@@ -40,7 +38,6 @@ local function repr(v, depth)
     end
 end
 
--- ---------------------------------------------------------------- gui builders
 local function new(inst, props)
     local obj = Instance.new(inst)
     for k, v in pairs(props) do obj[k] = v end
@@ -68,9 +65,9 @@ local main = new("Frame", {
 new("UICorner", {CornerRadius = UDim.new(0, 6), Parent = main})
 new("UIStroke", {Color = Color3.fromRGB(70, 70, 80), Thickness = 1, Parent = main})
 
-local title = new("TextLabel", {
+new("TextLabel", {
     Parent = main,
-    Size = UDim2.new(1, -60, 0, 28),
+    Size = UDim2.new(1, -210, 0, 28),
     Position = UDim2.new(0, 10, 0, 0),
     BackgroundTransparency = 1,
     Text = "BB Recorder — live capture",
@@ -79,6 +76,19 @@ local title = new("TextLabel", {
     TextSize = 14,
     TextXAlignment = Enum.TextXAlignment.Left,
 })
+
+local clear_btn = new("TextButton", {
+    Parent = main,
+    Size = UDim2.new(0, 60, 0, 22),
+    Position = UDim2.new(1, -205, 0, 3),
+    BackgroundColor3 = Color3.fromRGB(150, 50, 50),
+    BorderSizePixel = 0,
+    Text = "CLEAR",
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+})
+new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = clear_btn})
 
 local toggle_btn = new("TextButton", {
     Parent = main,
@@ -106,22 +116,9 @@ local copy_btn = new("TextButton", {
 })
 new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = copy_btn})
 
-local clear_btn = new("TextButton", {
-    Parent = main,
-    Size = UDim2.new(0, 60, 0, 22),
-    Position = UDim2.new(1, -205, 0, 3),
-    BackgroundColor3 = Color3.fromRGB(150, 50, 50),
-    BorderSizePixel = 0,
-    Text = "CLEAR",
-    TextColor3 = Color3.fromRGB(255, 255, 255),
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-})
-new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = clear_btn})
-
 local scroll = new("ScrollingFrame", {
     Parent = main,
-    Size = UDim2.new(1, -20, 1, -70),
+    Size = UDim2.new(1, -20, 1, -40),
     Position = UDim2.new(0, 10, 0, 28),
     BackgroundColor3 = Color3.fromRGB(10, 10, 12),
     BorderSizePixel = 0,
@@ -132,12 +129,12 @@ local scroll = new("ScrollingFrame", {
 })
 new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = scroll})
 
-local layout = new("UIListLayout", {
+new("UIListLayout", {
     Parent = scroll,
     SortOrder = Enum.SortOrder.LayoutOrder,
     Padding = UDim.new(0, 2),
 })
-local pad = new("UIPadding", {
+new("UIPadding", {
     Parent = scroll,
     PaddingLeft = UDim.new(0, 4),
     PaddingTop = UDim.new(0, 4),
@@ -171,20 +168,18 @@ local function append_line(kind, text)
         TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top,
         TextWrapped = true,
-        RichText = false,
     })
-    -- auto scroll to bottom
     task.defer(function()
         scroll.CanvasPosition = Vector2.new(0, math.max(0, scroll.AbsoluteCanvasSize.Y - scroll.AbsoluteWindowSize.Y))
     end)
 end
 
-local function log(kind, name, ...)
+-- forward variadic through a table
+local function log(kind, name, args)
     if not running then return end
     local parts = {}
-    local n = select("#", ...)
-    for i = 1, n do
-        parts[i] = repr(select(i, ...))
+    for i = 1, #args do
+        parts[i] = repr(args[i])
     end
     local full = string.format("%s | %s", name, table.concat(parts, ", "))
     table.insert(log_buf, string.format("[%s] %s", kind, full))
@@ -197,10 +192,10 @@ local function hook_button(btn)
     hooked[btn] = true
     local full = btn:GetFullName()
     btn.MouseButton1Click:Connect(function()
-        log("CLICK", full, btn:GetAttribute("ItemName") or btn.Name)
+        log("CLICK", full, {btn:GetAttribute("ItemName") or btn.Name})
     end)
     btn.MouseButton1Down:Connect(function()
-        log("DOWN", full)
+        log("DOWN", full, {})
     end)
 end
 
@@ -224,6 +219,10 @@ local gui_conn = PG.DescendantAdded:Connect(function(d)
 end)
 
 -- ---------------------------------------------------------------- remote hooks
+local function pack(...)
+    return {n = select("#", ...), ...}
+end
+
 local function hook_remote(r)
     if hooked[r] then return end
     hooked[r] = true
@@ -234,18 +233,20 @@ local function hook_remote(r)
     mt.__index = function(self, key)
         if key == "FireServer" and running then
             return function(_, ...)
-                log("FIRE", full, ...)
+                local args = pack(...)
+                log("FIRE", full, args)
                 return old(self, key)(self, ...)
             end
         elseif key == "InvokeServer" and running then
             return function(_, ...)
-                log("INVOKE", full, ...)
+                local args = pack(...)
+                log("INVOKE", full, args)
                 local ok, res = pcall(function() return old(self, key)(self, ...) end)
                 if ok then
-                    log("RESULT", full, res)
+                    log("RESULT", full, {res})
                     return res
                 else
-                    log("RESULT", full, "ERR: " .. tostring(res))
+                    log("RESULT", full, {"ERR: " .. tostring(res)})
                     error(res)
                 end
             end
@@ -272,7 +273,7 @@ toggle_btn.MouseButton1Click:Connect(function()
     running = not running
     toggle_btn.Text = running and "STOP" or "START"
     toggle_btn.BackgroundColor3 = running and Color3.fromRGB(40, 140, 60) or Color3.fromRGB(200, 160, 40)
-    log("STATUS", "recording " .. (running and "resumed" or "paused"))
+    log("STATUS", "recording " .. (running and "resumed" or "paused"), {})
 end)
 
 clear_btn.MouseButton1Click:Connect(function()
@@ -281,15 +282,11 @@ clear_btn.MouseButton1Click:Connect(function()
         if c:IsA("TextLabel") then c:Destroy() end
     end
     line_count = 0
-    log("STATUS", "cleared")
+    log("STATUS", "cleared", {})
 end)
 
-local function build_text()
-    return table.concat(log_buf, "\n")
-end
-
 copy_btn.MouseButton1Click:Connect(function()
-    local text = build_text()
+    local text = table.concat(log_buf, "\n")
     if setclipboard then
         setclipboard(text)
         copy_btn.Text = "COPIED"
@@ -318,5 +315,5 @@ getgenv().BBRecorderUI = {
     end,
 }
 
-log("STATUS", "recorder active")
-print("[BBRecorderUI] active — drag window, click buttons, open trade UI")
+log("STATUS", "recorder active", {})
+print("[BBRecorderUI] active")

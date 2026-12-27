@@ -1,318 +1,98 @@
--- language: Luau, file: bb_recorder_ui.lua, target: Roblox Blade Ball (executor)
--- Zero '...' anywhere in the script. Fixed-arity remote wrappers (up to 4 args).
-
-if getgenv().BBRecorderUI then
-    getgenv().BBRecorderUI.Stop()
-    task.wait(0.3)
-end
+-- language: Lua (Luau), file: bladeball_owned_probe.lua
+-- The diagnostic dump proves only that CurrentlyEquippedSword is an attribute.
+-- This script finds the actual owned list by probing the SwordAPI module and
+-- the ReplicatedInstances.Swords module table, then prints everything found.
 
 local Players = game:GetService("Players")
-local RS      = game:GetService("ReplicatedStorage")
-local LP      = Players.LocalPlayer
-local PG      = LP:WaitForChild("PlayerGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
 
-local log_buf = {}
-local hooked  = {}
-local running = true
+local out = {}
+local function log(...)
+    local parts = {}
+    for _, v in ipairs({...}) do table.insert(parts, tostring(v)) end
+    local line = table.concat(parts, " ")
+    table.insert(out, line)
+    print("[Probe]", line)
+end
 
-local function repr(v, depth)
-    depth = depth or 0
-    if depth > 2 then return "<...>" end
-    local t = typeof(v)
-    if t == "Instance" then
-        return v.ClassName .. "(" .. v.Name .. ")"
-    elseif t == "table" then
-        local parts, n = {}, 0
-        for k, vv in pairs(v) do
-            n = n + 1
-            if n > 12 then table.insert(parts, "..."); break end
-            if type(k) == "string" or type(k) == "number" then
-                table.insert(parts, tostring(k) .. "=" .. repr(vv, depth + 1))
+-- ── 1. dump every attribute on LocalPlayer ───────────────────────────────
+log("=== LocalPlayer attributes ===")
+for k, v in pairs(LocalPlayer:GetAttributes()) do
+    log(k, "=", type(v), tostring(v))
+end
+
+-- ── 2. probe SwordAPI ────────────────────────────────────────────────────
+log("=== SwordAPI module ===")
+local shared = ReplicatedStorage:FindFirstChild("Shared")
+local api = shared and shared:FindFirstChild("SwordAPI")
+if api then
+    local ok, mod = pcall(require, api)
+    if ok and type(mod) == "table" then
+        log("SwordAPI keys:")
+        for k, v in pairs(mod) do
+            log("  ", k, type(v))
+        end
+        -- common accessor names
+        for _, fn_name in ipairs({
+            "GetOwnedSwords", "GetInventory", "GetSwords", "GetAllSwords",
+            "GetPlayerSwords", "GetCollection", "GetEquippedSword",
+            "GetSwordByName", "GetSword", "GetListByRarity",
+        }) do
+            if type(mod[fn_name]) == "function" then
+                local ok2, res = pcall(mod[fn_name], LocalPlayer)
+                log("  call", fn_name, "->", ok2, type(res), tostring(res))
             end
         end
-        return "{" .. table.concat(parts, ", ") .. "}"
-    elseif t == "string" then
-        return string.format("%q", v)
     else
-        return tostring(v)
+        log("require SwordAPI failed:", mod)
     end
+else
+    log("SwordAPI not found")
 end
 
-local function new(inst, props)
-    local obj = Instance.new(inst)
-    for k, v in pairs(props) do obj[k] = v end
-    return obj
-end
-
-local screen = new("ScreenGui", {
-    Name = "BBRecorderUI",
-    Parent = PG,
-    ResetOnSpawn = false,
-    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-    DisplayOrder = 999,
-})
-
-local main = new("Frame", {
-    Name = "Main",
-    Parent = screen,
-    Size = UDim2.new(0, 520, 0, 380),
-    Position = UDim2.new(0, 20, 0, 80),
-    BackgroundColor3 = Color3.fromRGB(18, 18, 22),
-    BorderSizePixel = 0,
-    Active = true,
-    Draggable = true,
-})
-new("UICorner", {CornerRadius = UDim.new(0, 6), Parent = main})
-new("UIStroke", {Color = Color3.fromRGB(70, 70, 80), Thickness = 1, Parent = main})
-
-new("TextLabel", {
-    Parent = main,
-    Size = UDim2.new(1, -210, 0, 28),
-    Position = UDim2.new(0, 10, 0, 0),
-    BackgroundTransparency = 1,
-    Text = "BB Recorder — live capture",
-    TextColor3 = Color3.fromRGB(220, 220, 230),
-    Font = Enum.Font.GothamBold,
-    TextSize = 14,
-    TextXAlignment = Enum.TextXAlignment.Left,
-})
-
-local clear_btn = new("TextButton", {
-    Parent = main,
-    Size = UDim2.new(0, 60, 0, 22),
-    Position = UDim2.new(1, -205, 0, 3),
-    BackgroundColor3 = Color3.fromRGB(150, 50, 50),
-    BorderSizePixel = 0,
-    Text = "CLEAR",
-    TextColor3 = Color3.fromRGB(255, 255, 255),
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-})
-new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = clear_btn})
-
-local toggle_btn = new("TextButton", {
-    Parent = main,
-    Size = UDim2.new(0, 60, 0, 22),
-    Position = UDim2.new(1, -135, 0, 3),
-    BackgroundColor3 = Color3.fromRGB(40, 140, 60),
-    BorderSizePixel = 0,
-    Text = "STOP",
-    TextColor3 = Color3.fromRGB(255, 255, 255),
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-})
-new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = toggle_btn})
-
-local copy_btn = new("TextButton", {
-    Parent = main,
-    Size = UDim2.new(0, 60, 0, 22),
-    Position = UDim2.new(1, -70, 0, 3),
-    BackgroundColor3 = Color3.fromRGB(50, 110, 200),
-    BorderSizePixel = 0,
-    Text = "COPY",
-    TextColor3 = Color3.fromRGB(255, 255, 255),
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-})
-new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = copy_btn})
-
-local scroll = new("ScrollingFrame", {
-    Parent = main,
-    Size = UDim2.new(1, -20, 1, -40),
-    Position = UDim2.new(0, 10, 0, 28),
-    BackgroundColor3 = Color3.fromRGB(10, 10, 12),
-    BorderSizePixel = 0,
-    ScrollBarThickness = 8,
-    CanvasSize = UDim2.new(0, 0, 0, 0),
-    AutomaticCanvasSize = Enum.AutomaticSize.Y,
-    ScrollBarImageColor3 = Color3.fromRGB(90, 90, 100),
-})
-new("UICorner", {CornerRadius = UDim.new(0, 4), Parent = scroll})
-
-new("UIListLayout", {
-    Parent = scroll,
-    SortOrder = Enum.SortOrder.LayoutOrder,
-    Padding = UDim.new(0, 2),
-})
-new("UIPadding", {
-    Parent = scroll,
-    PaddingLeft = UDim.new(0, 4),
-    PaddingTop = UDim.new(0, 4),
-    PaddingRight = UDim.new(0, 4),
-    PaddingBottom = UDim.new(0, 4),
-})
-
-local line_count = 0
-
-local COLORS = {
-    CLICK   = Color3.fromRGB(100, 220, 255),
-    DOWN    = Color3.fromRGB(130, 180, 220),
-    FIRE    = Color3.fromRGB(255, 200, 100),
-    INVOKE  = Color3.fromRGB(255, 150, 150),
-    RESULT  = Color3.fromRGB(120, 230, 140),
-    STATUS  = Color3.fromRGB(200, 200, 200),
-}
-
-local function append_line(kind, text)
-    line_count = line_count + 1
-    new("TextLabel", {
-        Parent = scroll,
-        Size = UDim2.new(1, 0, 0, 0),
-        AutomaticSize = Enum.AutomaticSize.Y,
-        BackgroundTransparency = 1,
-        LayoutOrder = line_count,
-        Text = string.format("[%s] %s", kind, text),
-        TextColor3 = COLORS[kind] or Color3.fromRGB(220, 220, 220),
-        Font = Enum.Font.Code,
-        TextSize = 11,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextYAlignment = Enum.TextYAlignment.Top,
-        TextWrapped = true,
-    })
-    task.defer(function()
-        scroll.CanvasPosition = Vector2.new(0, math.max(0, scroll.AbsoluteCanvasSize.Y - scroll.AbsoluteWindowSize.Y))
-    end)
-end
-
-local function log(kind, name, arg1, arg2, arg3, arg4)
-    if not running then return end
-    local parts = {}
-    if arg1 ~= nil then parts[#parts + 1] = repr(arg1) end
-    if arg2 ~= nil then parts[#parts + 1] = repr(arg2) end
-    if arg3 ~= nil then parts[#parts + 1] = repr(arg3) end
-    if arg4 ~= nil then parts[#parts + 1] = repr(arg4) end
-    local full = string.format("%s | %s", name, table.concat(parts, ", "))
-    table.insert(log_buf, string.format("[%s] %s", kind, full))
-    append_line(kind, full)
-end
-
--- ---------------------------------------------------------------- button hooks
-local function hook_button(btn)
-    if hooked[btn] then return end
-    hooked[btn] = true
-    local full = btn:GetFullName()
-    btn.MouseButton1Click:Connect(function()
-        log("CLICK", full, btn:GetAttribute("ItemName") or btn.Name)
-    end)
-    btn.MouseButton1Down:Connect(function()
-        log("DOWN", full)
-    end)
-end
-
-local function scan_gui(root)
-    for _, d in ipairs(root:GetDescendants()) do
-        if d:IsA("TextButton") or d:IsA("ImageButton") then
-            hook_button(d)
+-- ── 3. probe ReplicatedInstances.Swords ──────────────────────────────────
+log("=== ReplicatedInstances.Swords ===")
+local ri = shared and shared:FindFirstChild("ReplicatedInstances")
+local swords_mod = ri and ri:FindFirstChild("Swords")
+if swords_mod then
+    local ok, mod = pcall(require, swords_mod)
+    if ok and type(mod) == "table" then
+        for k, v in pairs(mod) do
+            log("  ", k, type(v), type(v) == "table" and (v.Name or v.DisplayName or "?") or tostring(v))
         end
+    else
+        log("require Swords failed:", mod)
     end
+else
+    log("ReplicatedInstances.Swords not found")
 end
-scan_gui(PG)
 
-local gui_conn = PG.DescendantAdded:Connect(function(d)
-    if d:IsA("TextButton") or d:IsA("ImageButton") then
-        hook_button(d)
-    elseif d:IsA("ScreenGui") then
-        task.delay(0.1, function()
-            if d.Parent then scan_gui(d) end
-        end)
-    end
-end)
-
--- ---------------------------------------------------------------- remote hooks
--- Fixed-arity wrappers. Covers 0-4 args; remotes in this game use <=2.
-local function make_fire_wrapper(real_fn, full)
-    return function(a1, a2, a3, a4)
-        log("FIRE", full, a1, a2, a3, a4)
-        return real_fn(a1, a2, a3, a4)
+-- ── 4. probe SwordsController ────────────────────────────────────────────
+log("=== Controllers.SwordsController ===")
+local ctrl = ReplicatedStorage:FindFirstChild("Controllers")
+local sc = ctrl and ctrl:FindFirstChild("SwordsController")
+if sc then
+    local ok, mod = pcall(require, sc)
+    if ok and type(mod) == "table" then
+        for k, v in pairs(mod) do log("  ", k, type(v)) end
+    else
+        log("require SwordsController failed:", mod)
     end
 end
 
-local function make_invoke_wrapper(real_fn, full)
-    return function(a1, a2, a3, a4)
-        log("INVOKE", full, a1, a2, a3, a4)
-        local ok, res = pcall(real_fn, a1, a2, a3, a4)
-        if ok then
-            log("RESULT", full, res)
-            return res
-        else
-            log("RESULT", full, "ERR: " .. tostring(res))
-            error(res)
+-- ── 5. check for RemoteFunctions/Events that return owned swords ─────────
+log("=== Remote functions mentioning sword/inventory ===")
+for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+    if (d:IsA("RemoteFunction") or d:IsA("RemoteEvent") or d:IsA("BindableFunction")) then
+        local low = d.Name:lower()
+        if low:find("sword") or low:find("inventory") or low:find("owned") or low:find("equip") then
+            log("  ", d.ClassName, d:GetFullName())
         end
     end
 end
 
-local function hook_remote(r)
-    if hooked[r] then return end
-    hooked[r] = true
-    local full = r:GetFullName()
-    local mt = getrawmetatable(r)
-    if not mt or mt.__bb_hooked then return end
-    local old = mt.__index
-    if type(old) ~= "function" then return end
-
-    mt.__index = function(self, key)
-        local real_fn = old(self, key)
-        if key == "FireServer" and running then
-            return make_fire_wrapper(real_fn, full)
-        elseif key == "InvokeServer" and running then
-            return make_invoke_wrapper(real_fn, full)
-        end
-        return real_fn
-    end
-    mt.__bb_hooked = true
-end
-
-for _, d in ipairs(RS:GetDescendants()) do
-    if d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") or d:IsA("RemoteFunction") then
-        hook_remote(d)
-    end
-end
-
-local rs_conn = RS.DescendantAdded:Connect(function(d)
-    if d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") or d:IsA("RemoteFunction") then
-        hook_remote(d)
-    end
-end)
-
--- ---------------------------------------------------------------- button actions
-toggle_btn.MouseButton1Click:Connect(function()
-    running = not running
-    toggle_btn.Text = running and "STOP" or "START"
-    toggle_btn.BackgroundColor3 = running and Color3.fromRGB(40, 140, 60) or Color3.fromRGB(200, 160, 40)
-    log("STATUS", "recording " .. (running and "resumed" or "paused"))
-end)
-
-clear_btn.MouseButton1Click:Connect(function()
-    log_buf = {}
-    for _, c in ipairs(scroll:GetChildren()) do
-        if c:IsA("TextLabel") then c:Destroy() end
-    end
-    line_count = 0
-    log("STATUS", "cleared")
-end)
-
-copy_btn.MouseButton1Click:Connect(function()
-    local text = table.concat(log_buf, "\n")
-    local ok = false
-    if setclipboard then ok = pcall(setclipboard, text)
-    elseif toclipboard then ok = pcall(toclipboard, text) end
-    copy_btn.Text = ok and "COPIED" or "NO CLIP"
-    task.delay(1.2, function() copy_btn.Text = "COPY" end)
-end)
-
-getgenv().BBRecorderUI = {
-    Stop = function()
-        gui_conn:Disconnect()
-        rs_conn:Disconnect()
-        screen:Destroy()
-        getgenv().BBRecorderUI = nil
-    end,
-    dump = function()
-        print("======== FULL LOG ========")
-        for _, l in ipairs(log_buf) do print(l) end
-        print("======== END LOG ========")
-    end,
-}
-
-log("STATUS", "recorder active")
-print("[BBRecorderUI] active")
+-- ── 6. return everything as one string ───────────────────────────────────
+local joined = table.concat(out, "\n")
+if setclipboard then setclipboard(joined) elseif toclipboard then toclipboard(joined) end
+print("[Probe] done — result copied to clipboard")
